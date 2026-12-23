@@ -120,6 +120,18 @@ def test_done_lists_a_few_ignored_files_and_removes_them(root, capsys):
     assert not alpha.exists()
 
 
+def test_done_doesnt_count_a_venv_as_ignored_files(root, capsys):
+    alpha = ignored_task(root, "out/a.bin")
+    (alpha / ".venv" / "lib").mkdir(parents=True)
+    (alpha / ".venv" / "lib" / "big").write_bytes(b"x" * (ws.MAX_IGNORED + 1))
+    (alpha / ".gitignore").write_text("out/\n*.log\n.venv/\n")
+    run("commit", "-qam", "venv", cwd=alpha)
+    run("push", "-q", "origin", "fix", cwd=alpha)
+    assert ws.main(["done", "fix"], root) == 0
+    out = capsys.readouterr().out
+    assert "1 ignored files" in out and ".venv" not in out and not alpha.exists()
+
+
 def test_done_says_nothing_about_ignored_files_when_there_are_none(root, capsys):
     ignored_task(root)
     assert ws.main(["done", "fix"], root) == 0

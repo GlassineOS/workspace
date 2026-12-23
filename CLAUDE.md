@@ -112,8 +112,8 @@ tools/loop up NAME --as NAME; tools/loop restore NAME --as NAME  # the same in t
 **Writing a tool:** Python 3, standard library only, an executable with no extension in `tools/`, and the SPDX header
 like `ws`. `tools/wslib.py` finds `artifacts/` and `notes/` from `~/GlassineOS`, so it works from a worktree;
 `GLASSINE_WORKSPACE` overrides it, for tests. Tests go in `tests/` (`tests/conftest.py` has a temporary workspace),
-and `make check` runs them. System python3 has no pytest: put a venv at `work/<task>/.venv` and
-run `PATH=$PWD/../.venv/bin:$PATH make check`.
+and `make check` runs them. System python3 has no pytest: run `make test-env` first (it makes `.venv`
+in the checkout, which `make check` uses; `ws done` doesn't count it as ignored files).
 
 Organization guidance for coding agents (run `git submodule update --init` if the import
 below is missing):

@@ -68,10 +68,15 @@ def _size(path: Path) -> int:
         return 0  # gone, or unreadable: it's still listed
 
 
+VENV = ".venv"
+
+
 def ignored(path: Path) -> list[tuple[Path, int]]:
     """Every ignored file in a checkout and its submodules, with its size. git status doesn't see these."""
     found = []
     for name in git("ls-files", "--others", "--ignored", "--exclude-standard", "-z", cwd=path).split("\0"):
+        if name == VENV or name.startswith(VENV + "/"):  # `make test-env` builds it again, so it never keeps a task
+            continue
         if name.endswith("/"):  # a repository inside an ignored folder: git stops at its edge
             for at, _, files in os.walk(path / name):
                 found += [(Path(at) / f, _size(Path(at) / f)) for f in files]

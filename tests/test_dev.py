@@ -26,6 +26,12 @@ SECONDS = 20  # every run is bounded, so a read of a FIFO fails the test instead
 DAY_ON_THE_DEVICE = 1_000_000_000  # far from this host's clock, so using the wrong clock shows
 
 
+def toml_value(v):
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{json.dumps(k)} = {json.dumps(x)}" for k, x in v.items()) + "}"
+    return json.dumps(v)
+
+
 class FakeDevice:
     def __init__(self, tmp, env):
         self.root = tmp / "device"
@@ -40,7 +46,8 @@ class FakeDevice:
             (self.root / name).write_text(text + ("" if text.endswith("\n") else "\n"))
         self._script(self.bin / "date", f'cat "{self.root}/clock"')
         self._script(self.root / "fake-ssh", f"""root="{self.root}"
-script=$(cat)
+for last; do :; done
+case "$last" in "sh -c "*) inline=1; script=$last;; *) inline=; script=$(cat);; esac
 printf '%s\\n----\\n' "$script" >> "$root/commands.log"
 [ -e "$root/unreachable" ] && exit 255
 # fail-when: strings, one a line. A script holding one gets ssh's own failure and doesn't run
@@ -48,7 +55,7 @@ if [ -s "$root/fail-when" ] && printf '%s\\n' "$script" | grep -qF -f "$root/fai
 [ -e "$root/hang" ] && exec sleep 5
 cd "$root"
 export PATH="$root/bin:$PATH"
-printf '%s\\n' "$script" | sh -s
+if [ -z "$inline" ]; then printf '%s\\n' "$script" | sh -s; else eval "$last"; fi
 code=$?
 # lose-reply: strings, one a line. The first script holding one runs, and its answer never comes back
 if [ -s "$root/lose-reply" ] && printf '%s\\n' "$script" | grep -qF -f "$root/lose-reply"; then rm -f "$root/lose-reply"; exit 255; fi
@@ -66,7 +73,7 @@ exit $code""")
         values = {"renderer_expected": "gles2", "fallback_flag": str(r / "fallback"), "settings": str(r / "settings"),
                   "seed": str(r / "seed"), "binds_watch": ["/usr", "/etc"], "release_tries": 1, "release_gap_seconds": 0,
                   "compositor": "nosuchprocess", **more}
-        lines = [f"{k} = {json.dumps(v)}" for k, v in values.items()] + ["[probes]"]
+        lines = [f"{k} = {toml_value(v)}" for k, v in values.items()] + ["[probes]"]
         probes = {"boot_id": f"cat {r}/boot_id", "hangchecks": f"cat {r}/hangchecks", "binds": f"cat {r}/mountinfo", "renderer": f"cat {r}/renderer",
                   "kit_id": f"cat {r}/kit_id", "base": "echo base-7", "deployment": "echo dep-7", "boot_image": "echo boot-img", "bases": "echo base-6 base-7",
                   "compositor_commit": f"cat {r}/commit", "battery_temp": "echo 300", "charging": "echo Discharging",
@@ -1068,3 +1075,312 @@ def test_without_an_ssh_command_nothing_runs_and_it_says_where_to_set_one(rig):
 def test_the_device_name_comes_from_the_config(rig):
     rig.device.config(name="bench-1")
     assert json.loads(rig.dev("status", "--json").stdout)["device"] == "bench-1"
+
+
+# --- named devices, and the commands that act on a held device
+
+def add_device(rig, ident, text=None, notes=False):
+    folder = Path(rig.env["GLASSINE_WORKSPACE"]) / "devices" / ident
+    folder.mkdir(parents=True)
+    (folder / "device.toml").write_text(text if text is not None else (Path(rig.env["GLASSINE_WORKSPACE"]) / "dev.toml").read_text())
+    if notes:
+        (folder / "NOTES.md").write_text("notes\n")
+    return folder
+
+
+def run_bytes(rig, *args, data=b"", env=None, code=0):
+    done = subprocess.run([sys.executable, str(TOOLS / "dev"), *map(str, args)], input=data, capture_output=True,
+                          env={**rig.env, **(env or {})}, cwd=rig.tmp, timeout=SECONDS)
+    assert done.returncode == code, done.stdout + done.stderr
+    return done
+
+
+def test_the_only_device_is_chosen_and_names_the_snapshot(rig):
+    add_device(rig, "alpha")
+    (Path(rig.env["GLASSINE_WORKSPACE"]) / "dev.toml").unlink()
+    assert json.loads(rig.dev("status", "--json").stdout)["device"] == "alpha"
+
+
+def test_several_devices_need_a_choice_and_the_refusal_lists_them(rig):
+    add_device(rig, "alpha")
+    add_device(rig, "beta")
+    err = rig.dev("status", code=1).stderr
+    assert "alpha" in err and "beta" in err
+    assert json.loads(rig.dev("status", "--json", "--device", "beta").stdout)["device"] == "beta"
+    assert json.loads(rig.dev("--device=alpha", "status", "--json").stdout)["device"] == "alpha"
+    rig.env["GLASSINE_DEV_DEVICE"] = "beta"
+    assert json.loads(rig.dev("status", "--json").stdout)["device"] == "beta"
+    assert json.loads(rig.dev("status", "--json", "--device", "alpha").stdout)["device"] == "alpha"  # the option wins
+
+
+def test_a_device_id_cant_escape_and_must_exist(rig):
+    add_device(rig, "alpha")
+    assert "letters" in rig.dev("status", "--device", "../x", code=1).stderr
+    assert "no device" in rig.dev("status", "--device", "nope", code=1).stderr
+
+
+def test_a_name_in_device_toml_must_be_the_id(rig):
+    base = (Path(rig.env["GLASSINE_WORKSPACE"]) / "dev.toml").read_text()
+    add_device(rig, "alpha", 'name = "other"\n' + base)
+    assert "name" in rig.dev("status", code=1).stderr
+    (Path(rig.env["GLASSINE_WORKSPACE"]) / "devices/alpha/device.toml").write_text('name = "alpha"\n' + base)
+    rig.dev("status")
+
+
+def test_no_devices_folder_is_dev_toml_as_before(rig):
+    assert json.loads(rig.dev("status", "--json").stdout)["device"] == "device"
+    assert "no device" in rig.dev("status", "--device", "alpha", code=1).stderr
+
+
+def test_take_exports_the_device_to_its_command(rig):
+    add_device(rig, "alpha")
+    add_device(rig, "beta")
+    out = rig.tmp / "seen"
+    rig.take("a", "--device", "beta", cmd=["sh", "-c", f'printf %s "$GLASSINE_DEV_DEVICE" > {out}'])
+    assert out.read_text() == "beta"
+
+
+def test_new_settings_are_known_and_unknown_ones_still_refused(rig):
+    rig.device.config(binds_expected=["/etc/x"], session_process="shellp", usb={"normal": "1234:abcd"})
+    rig.dev("status")
+    rig.device.config(nonsense=1)
+    assert "unknown settings" in rig.dev("status", code=1).stderr
+    rig.device.config(usb={"normal": "12:abcd"})
+    assert "usb normal" in rig.dev("status", code=1).stderr
+
+
+def test_expected_binds_are_skipped_by_the_check(rig):
+    rig.device.set("mountinfo", "20 1 0:20 / / rw - ext4 /dev/root rw\n30 20 0:21 /sub /etc/mine rw - ext4 /dev/x rw\n"
+                                "31 20 0:21 /sub /etc/deep/er rw - ext4 /dev/x rw\n")
+    assert "no override record" in rig.take("a", code=1).stderr
+    rig.device.config(binds_expected=["/etc/mine", "/etc/deep/"])
+    rig.take("a")
+    rig.dev("release", "--as", "a")
+    rig.device.config(binds_expected=["/etc/mine"])  # exact only: the deeper one still counts
+    assert "/etc/deep/er" in rig.take("a", code=1).stderr
+
+
+def sysfs(tmp, *devices):
+    root = tmp / "sys"
+    for i, (vid, pid, product) in enumerate(devices):
+        d = root / "bus/usb/devices" / f"1-{i}"
+        d.mkdir(parents=True)
+        (d / "idVendor").write_text(vid + "\n")
+        (d / "idProduct").write_text(pid + "\n")
+        if product:
+            (d / "product").write_text(product + "\n")
+        (d / "serial").write_text("SECRETSERIAL\n")
+    return {"GLASSINE_DEV_SYSFS": str(root)}
+
+
+def test_list_says_which_usb_mode_is_connected_and_never_the_serial(rig):
+    usb = '[usb]\nnormal = "1111:2222"\nflash = "3333:4444 Boot"\n'
+    base = (Path(rig.env["GLASSINE_WORKSPACE"]) / "dev.toml").read_text()
+    add_device(rig, "alpha", base + usb, notes=True)
+    add_device(rig, "beta", 'ssh = "x"\n[usb]\nnormal = "5555:6666"\n')
+    add_device(rig, "gamma", "this is not toml [")
+    env = sysfs(rig.tmp, ("3333", "4444", "Bootloader mode"), ("9999", "9999", ""))
+    done = run_bytes(rig, "list", "--json", env=env)
+    rows = {r["device"]: r for r in json.loads(done.stdout)["devices"]}
+    assert rows["alpha"]["usb"] == "flash" and rows["alpha"]["error"] is None
+    assert rows["alpha"]["notes"] == str((Path(rig.env["GLASSINE_WORKSPACE"]) / "devices/alpha/NOTES.md").resolve())
+    assert rows["beta"]["usb"] is None and rows["beta"]["notes"] is None
+    assert rows["gamma"]["error"] and rows["gamma"]["usb"] is None
+    text = run_bytes(rig, "list", env=env).stdout.decode()
+    assert "alpha: usb mode flash" in text and "beta: not connected" in text and "gamma: error" in text
+    assert b"SECRETSERIAL" not in done.stdout and "SECRETSERIAL" not in text
+    # the product words must be a prefix, and the ids must match
+    (rig.tmp / "sys").rename(rig.tmp / "sys0")
+    env = sysfs(rig.tmp, ("3333", "4444", "The Boot"))
+    rows = {r["device"]: r for r in json.loads(run_bytes(rig, "list", "--json", env=env).stdout)["devices"]}
+    assert rows["alpha"]["usb"] is None
+
+
+def test_list_contacts_no_device(rig):
+    add_device(rig, "alpha")
+    run_bytes(rig, "list", env=sysfs(rig.tmp))
+    assert not rig.device.log.exists() or "----" not in rig.device.log.read_text()
+
+
+def test_as_defaults_to_the_session_in_the_environment(rig):
+    rig.env["GLASSINE_HUB_SESSION"] = "sess"
+    rig.dev("take", "--purpose", "t", "--expect", "30m")
+    assert rig.device.field("owner") == "sess"
+    rig.dev("release")
+    del rig.env["GLASSINE_HUB_SESSION"]
+    done = rig.dev("take", "--purpose", "t", "--expect", "30m", code=2)
+    assert "--as" in done.stderr
+
+
+def test_a_refused_take_says_how_to_queue(rig):
+    rig.take("a")
+    err = rig.take("b", code=1).stderr
+    assert 'dev wait --as b --on "the lock is free" --until 2h' in err
+
+
+def test_ssh_runs_only_for_the_holder(rig):
+    marker = rig.tmp / "ran"
+    nobody = rig.dev("ssh", "--as", "a", "--", f"touch {marker}", code=97)
+    assert "nobody holds" in nobody.stderr and not marker.exists()
+    rig.take("a")
+    other = rig.dev("ssh", "--as", "b", "--", f"touch {marker}", code=97)
+    assert "held by a" in other.stderr and not marker.exists()
+    rig.dev("ssh", "--as", "a", "--", f"touch {marker}")
+    assert marker.exists()
+
+
+def test_ssh_checks_the_lock_in_the_same_call_that_runs_the_command(rig):
+    rig.take("a")
+    rig.dev("ssh", "--as", "a", "--", "true")
+    calls = [c for c in rig.device.log.read_text().split("\n----\n") if "exit 97" in c]
+    assert calls and all("true" in c for c in calls)
+
+
+def test_ssh_passes_bytes_and_the_exit_status(rig):
+    rig.take("a")
+    data = bytes(range(256)) * 50
+    done = run_bytes(rig, "ssh", "--as", "a", "--", "cat", data=data)
+    assert done.stdout == data
+    done = run_bytes(rig, "ssh", "--as", "a", "--", "sh -c 'echo oops >&2; exit 7'", code=7)
+    assert b"oops" in done.stderr
+
+
+def test_ssh_one_argument_is_a_command_line_several_are_argv(rig):
+    rig.take("a")
+    assert run_bytes(rig, "ssh", "--as", "a", "--", "echo one; echo two").stdout == b"one\ntwo\n"
+    assert run_bytes(rig, "ssh", "--as", "a", "--", "echo", "a b;", "$HOME").stdout == b"a b; $HOME\n"
+    assert "needs the command" in rig.dev("ssh", "--as", "a", code=1).stderr
+
+
+def test_ssh_failure_stays_255_and_has_no_timeout(rig):
+    rig.take("a")
+    (rig.device.root / "unreachable").write_text("")
+    rig.dev("ssh", "--as", "a", "--", "true", code=255)
+
+
+def test_push_copies_checks_and_keeps_the_mode(rig):
+    rig.take("a")
+    src = rig.tmp / "src.bin"
+    src.write_bytes(bytes(range(256)) * 10)
+    src.chmod(0o750)
+    dest = rig.tmp / "dest.bin"
+    rig.dev("push", "--as", "a", src, dest)
+    assert dest.read_bytes() == src.read_bytes() and stat.S_IMODE(dest.stat().st_mode) == 0o750
+    assert [p.name for p in rig.tmp.iterdir() if "dev-tmp" in p.name] == []
+
+
+def test_push_refusals_run_nothing(rig):
+    src = rig.tmp / "src"
+    src.write_text("x")
+    dest = rig.tmp / "dest"
+    assert "nobody holds" in rig.dev("push", "--as", "a", src, dest, code=97).stderr and not dest.exists()
+    rig.take("a")
+    assert "held by a" in rig.dev("push", "--as", "b", src, dest, code=97).stderr and not dest.exists()
+    assert "absolute" in rig.dev("push", "--as", "a", src, "rel", code=1).stderr
+    assert "/run" in rig.dev("push", "--as", "a", src, "/run/x", code=1).stderr
+    assert "regular" in rig.dev("push", "--as", "a", rig.tmp, dest, code=1).stderr
+    assert not dest.exists()
+
+
+def test_push_refuses_without_room(rig):
+    rig.take("a")
+    src = rig.tmp / "src"
+    src.write_text("x")
+    bin_ = rig.device.bin
+    rig.device._script(bin_ / "df", "echo Filesystem; echo 'x 1 1 100 1% /'")  # 100 KiB free
+    assert "not enough room" in rig.dev("push", "--as", "a", src, rig.tmp / "dest", code=98).stderr
+    assert not (rig.tmp / "dest").exists()
+
+
+def test_push_that_differs_is_removed_and_not_moved_in(rig):
+    rig.take("a")
+    src = rig.tmp / "src"
+    src.write_text("hello")
+    rig.device._script(rig.device.bin / "sha256sum", "cat >/dev/null 2>&1; echo 0000 -")  # the device disagrees
+    assert "differs" in rig.dev("push", "--as", "a", src, rig.tmp / "dest", code=99).stderr
+    assert not (rig.tmp / "dest").exists() and not [p for p in rig.tmp.iterdir() if "dev-tmp" in p.name]
+
+
+def test_pull_copies_checks_and_writes_private(rig):
+    rig.take("a")
+    remote = rig.tmp / "remote.bin"
+    remote.write_bytes(bytes(range(256)) * 30)
+    local = rig.tmp / "got.bin"
+    rig.dev("pull", "--as", "a", remote, local)
+    assert local.read_bytes() == remote.read_bytes() and stat.S_IMODE(local.stat().st_mode) == 0o600
+    assert not [p for p in rig.tmp.iterdir() if "dev-tmp" in p.name]
+
+
+def test_pull_refusals_write_nothing(rig):
+    remote = rig.tmp / "remote"
+    remote.write_text("x")
+    local = rig.tmp / "got"
+    rig.dev("pull", "--as", "a", remote, local, code=97)
+    rig.take("a")
+    rig.dev("pull", "--as", "b", remote, local, code=97)
+    assert "absolute" in rig.dev("pull", "--as", "a", "rel", local, code=1).stderr
+    assert "/run" in rig.dev("pull", "--as", "a", "/var/run/x", local, code=1).stderr
+    rig.dev("pull", "--as", "a", rig.tmp / "missing", local, code=1)
+    rig.dev("pull", "--as", "a", rig.tmp, local, code=1)
+    assert not local.exists() and not [p for p in rig.tmp.iterdir() if "dev-tmp" in p.name]
+
+
+def test_pull_that_differs_writes_nothing(rig):
+    rig.take("a")
+    remote = rig.tmp / "remote"
+    remote.write_text("x")
+    rig.device._script(rig.device.bin / "sha256sum", "echo 0000 -")
+    local = rig.tmp / "got"
+    assert "differs" in rig.dev("pull", "--as", "a", remote, local, code=1).stderr
+    assert not local.exists() and not [p for p in rig.tmp.iterdir() if "dev-tmp" in p.name]
+
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\0\1\2 pixels"
+
+
+def screen(rig, png=PNG_BYTES):
+    """A process with a display in its environment, a pidof that finds it, and a grim that prints a picture."""
+    proc = subprocess.Popen(["sleep", "30"], env={"WAYLAND_DISPLAY": "wl-test", "XDG_RUNTIME_DIR": "/somewhere"})
+    bin_ = rig.device.bin
+    (rig.tmp / "picture").write_bytes(png)
+    rig.device._script(bin_ / "pidof", f"[ \"$2\" = shellp ] && echo {proc.pid}")
+    rig.device._script(bin_ / "grim", f'[ "$WAYLAND_DISPLAY $XDG_RUNTIME_DIR" = "wl-test /somewhere" ] && [ "$*" = "-t png -" ] && cat "{rig.tmp}/picture"')
+    return proc
+
+
+def test_shot_writes_a_private_png(rig):
+    rig.device.config(session_process="shellp")
+    proc = screen(rig)
+    try:
+        rig.take("a")
+        out = rig.tmp / "shot.png"
+        out.write_text("old")
+        out.chmod(0o644)
+        rig.dev("shot", "--as", "a", "--out", out)
+        assert out.read_bytes() == PNG_BYTES and stat.S_IMODE(out.stat().st_mode) == 0o600
+        assert "/run" not in rig.device.log.read_text()
+    finally:
+        proc.kill()
+
+
+def test_shot_refusals_write_nothing(rig):
+    out = rig.tmp / "shot.png"
+    rig.dev("shot", "--as", "a", "--out", out, code=1)  # session_process isn't set
+    rig.device.config(session_process="shellp")
+    proc = screen(rig, png=b"not a png")
+    try:
+        rig.dev("shot", "--as", "a", "--out", out, code=97)
+        rig.take("a")
+        rig.dev("shot", "--as", "b", "--out", out, code=97)
+        assert "isn't a PNG" in rig.dev("shot", "--as", "a", "--out", out, code=1).stderr
+        proc.kill()
+        proc.wait()
+        rig.device._script(rig.device.bin / "pidof", "exit 1")
+        assert "isn't running" in rig.dev("shot", "--as", "a", "--out", out, code=1).stderr
+        assert not out.exists()
+    finally:
+        proc.kill()
+
+
+def test_the_help_warns_about_screenshots(rig):
+    assert "never in a repository" in rig.dev("shot", "--help").stdout

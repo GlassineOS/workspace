@@ -24,6 +24,8 @@ from pathlib import Path
 
 import wslib
 
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+USB_MODE = re.compile(r"[0-9a-f]{4}:[0-9a-f]{4}(?: \S.*)?")  # vvvv:pppp, or with words the product string starts with
 STORE_PARTS = ("queue.d", "overrides.d", "left.d", "history.d")
 LEFT_STATES = ("cpu-renderer",)  # short and fixed: anything else needs --dirty from the next session
 HISTORY_KEPT = 50
@@ -42,6 +44,9 @@ DEFAULTS = {
     "compositor": "",  # process names, for the hash of what's running
     "daemon": "",
     "binds_watch": ["/usr", "/etc", "/bin", "/sbin", "/lib", "/opt"],
+    "binds_expected": [],  # mount points that are the deployment's own: "/x/" matches all beneath it, "/x" only itself
+    "session_process": "",  # the process whose environment says which display to screenshot, for dev shot
+    "usb": {},  # mode name -> "vvvv:pppp" or "vvvv:pppp Words" (Words: a prefix of the USB product string), for dev list
     "wait_max_hours": 4,
     "release_tries": 6,  # after CMD: the device may be rebooting, and the lock survives that
     "release_gap_seconds": 10,
@@ -87,21 +92,62 @@ class Config:
             raise AttributeError(key) from None
 
 
-def load_config() -> Config:
-    """Defaults, then dev.toml in the workspace (ignored by git), then the environment."""
-    path = wslib.home() / "dev.toml"
-    values = dict(DEFAULTS)
-    probes = dict(DEFAULT_PROBES)
-    if path.exists():
-        try:
-            read = tomllib.loads(path.read_text())
-        except tomllib.TOMLDecodeError as e:
-            raise wslib.ToolError(f"{path}: {e}") from e
-        probes.update(read.pop("probes", {}))
-        unknown = sorted(set(read) - set(DEFAULTS))
-        if unknown:
-            raise wslib.ToolError(f"{path}: unknown settings: {', '.join(unknown)}")
-        values.update(read)
+def device_ids() -> list[str]:
+    """The devices with settings: a folder devices/<id>/ holding a device.toml."""
+    folder = wslib.home() / "devices"
+    if not folder.is_dir():
+        return []
+    return sorted(d.name for d in folder.iterdir() if NAME.fullmatch(d.name) and (d / "device.toml").is_file())
+
+
+def usb_modes(table) -> dict:
+    if not isinstance(table, dict):
+        raise wslib.ToolError("usb: a table of mode name = \"vvvv:pppp\" or \"vvvv:pppp Words\"")
+    for mode, text in table.items():
+        if not isinstance(text, str) or not USB_MODE.fullmatch(text):
+            raise wslib.ToolError(f"usb {mode}: {text!r} isn't vvvv:pppp (lower-case hex), optionally followed by a space and words")
+    return table
+
+
+def read_settings(path: Path, ident: str | None) -> tuple[dict, dict]:
+    values, probes = dict(DEFAULTS), dict(DEFAULT_PROBES)
+    try:
+        read = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as e:
+        raise wslib.ToolError(f"{path}: {e}") from e
+    probes.update(read.pop("probes", {}))
+    unknown = sorted(set(read) - set(DEFAULTS))
+    if unknown:
+        raise wslib.ToolError(f"{path}: unknown settings: {', '.join(unknown)}")
+    if ident is not None:
+        if read.get("name", ident) != ident:
+            raise wslib.ToolError(f"{path}: name {read['name']!r} isn't the folder's id {ident!r}")
+        read["name"] = ident
+    values.update(read)
+    values["usb"] = usb_modes(values["usb"])
+    return values, probes
+
+
+def load_config(device: str | None = None) -> Config:
+    """Defaults, then the chosen device's devices/<id>/device.toml in the workspace (ignored by git), then the environment.
+
+    The device is the argument, else GLASSINE_DEV_DEVICE, else the only one there is. With no devices folder at all it's
+    dev.toml, as before."""
+    ident = device or os.environ.get("GLASSINE_DEV_DEVICE") or None
+    ids = device_ids()
+    if ident is None and len(ids) > 1:
+        raise wslib.ToolError(f"several devices, say which: --device ID or GLASSINE_DEV_DEVICE: {', '.join(ids)}")
+    if ident is None and ids:
+        ident = ids[0]
+    if ident is not None:
+        if not NAME.fullmatch(ident):
+            raise wslib.ToolError(f"device {ident!r}: letters, digits, '.', '_' and '-' only")
+        if ident not in ids:
+            raise wslib.ToolError(f"no device {ident!r}: no devices/{ident}/device.toml in the workspace" + (f" (there is {', '.join(ids)})" if ids else ""))
+        values, probes = read_settings(wslib.home() / "devices" / ident / "device.toml", ident)
+    else:
+        path = wslib.home() / "dev.toml"
+        values, probes = read_settings(path, None) if path.exists() else (dict(DEFAULTS), dict(DEFAULT_PROBES))
     values["ssh"] = os.environ.get("GLASSINE_DEV_SSH") or values["ssh"]
     values["store"] = os.environ.get("GLASSINE_DEV_STORE") or values["store"]
     if not values["store"].startswith("/"):
@@ -110,6 +156,40 @@ def load_config() -> Config:
         if touches_run(text):
             raise wslib.ToolError(f"{where} {text!r}: never read or glob /run on the device, its control FIFO blocks")
     return Config(values, probes)
+
+
+def sysfs_root() -> Path:
+    return Path(os.environ.get("GLASSINE_DEV_SYSFS") or "/sys")
+
+
+def usb_seen() -> list[tuple[str, str, str]]:
+    """(vendor, product id, product string) of what's plugged into this host. The serial is never read."""
+    seen = []
+    for d in sorted((sysfs_root() / "bus/usb/devices").glob("*")):
+        try:
+            got = [(d / n).read_text().strip().lower() for n in ("idVendor", "idProduct")]
+        except OSError:
+            continue
+        try:
+            product = (d / "product").read_text().strip()
+        except OSError:
+            product = ""
+        seen.append((got[0], got[1], product))
+    return seen
+
+
+def usb_mode(config: Config) -> str | None:
+    """Which of the device's USB modes is connected to this host, if any."""
+    seen = usb_seen()
+    for mode, text in config.usb.items():
+        ids, _, words = text.partition(" ")
+        if any(f"{v}:{p}" == ids and prod.startswith(words) for v, p, prod in seen):
+            return mode
+    return None
+
+
+def bind_expected(point: str, expected: list[str]) -> bool:
+    return any(point.startswith(e) if e.endswith("/") else point == e for e in expected)
 
 
 def word(text: str | None) -> str:
@@ -196,7 +276,7 @@ class Device:
     def __init__(self, config: Config):
         self.config = config
         if not config.ssh.strip():
-            raise wslib.ToolError("no way to reach the device: set GLASSINE_DEV_SSH, or ssh in dev.toml, "
+            raise wslib.ToolError("no way to reach the device: set GLASSINE_DEV_SSH, or ssh in the device's settings (devices/ID/device.toml, or dev.toml), "
                                   "to the ssh command, e.g. ssh -o BatchMode=yes root@HOST")
         self.argv = shlex.split(config.ssh)
         self.quoted = shlex.quote(config.store)
@@ -213,6 +293,13 @@ class Device:
         if done.returncode == 255:
             raise Unreachable(f"can't reach the device: {done.stderr.strip() or 'ssh failed'}")
         return done
+
+    def passthrough(self, script: str, **kw) -> subprocess.Popen:
+        """The script as the remote command, not on stdin, so stdin and stdout are free for what it moves. Not timed out."""
+        try:
+            return subprocess.Popen([*self.argv, "sh -c " + shlex.quote(script)], **kw)
+        except OSError as e:
+            raise wslib.ToolError(f"can't run {self.argv[0]}: {e}") from e
 
     def do(self, body: str) -> str:
         """Run shell inside the store, on the device. Any failure is a failure of the command."""
@@ -417,7 +504,7 @@ def device_check(config: Config, st: State) -> list[Check]:
         out.append(Check("binds", "fail", "couldn't read the mounts"))
     else:
         recorded = {v.get("target") for v in overrides.values()}
-        stray = [b for b in mountinfo_binds(got[1], config.binds_watch) if b not in recorded]
+        stray = [b for b in mountinfo_binds(got[1], config.binds_watch) if b not in recorded and not bind_expected(b, config.binds_expected)]
         out.append(Check("binds", "fail", f"no override record: {', '.join(stray)}") if stray else Check("binds", "ok", "all recorded"))
 
     now, seed = probe("_settings"), probe("_seed")

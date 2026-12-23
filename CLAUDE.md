@@ -11,6 +11,7 @@ repository's own `CLAUDE.md` loads when you read its files, and applies inside i
 | `work/<task>/<repo>/` | your worktrees | All edits, builds and commits happen here. |
 | `tools/` | the workspace's own tools, beside `ws` | Run them from any checkout. |
 | `repro/`, `bench/`, `loop/` | reproducers, benchmarks and per-binary recipes, each a folder with its `.toml` | Code only: results go to `artifacts/`. |
+| `devices/<id>/` | one folder per device: `device.toml` (its settings, `[usb]` modes, `binds_expected`) and `NOTES.md` (read it before touching that device) | Ignored, on this host only. No model names, addresses or serials in a repository. |
 | `artifacts/` | dumps, bases, images, captures, bench, repro results, vendor files, each with a `manifest.jsonl` | Ignored, on this host only. Goes through `art`. |
 | `notes/` | what's known, per topic: `notes/<area>/<topic>.md`, its own local git with no remote | Ignored, on this host only. Goes through `notes`, or by hand with its pre-commit hook. |
 | `~/.cache/glassine/` | build output, kernel objects, downloads: what can be rebuilt | Anything may delete it. Nothing may point into it. |
@@ -62,6 +63,9 @@ tools/dev take --as NAME --purpose WORDS --expect 30m -- CMD     # the device lo
 tools/dev release --as NAME                                      # without CMD it's held until this
 tools/dev wait --as NAME --on WORDS --until 2h                   # queue; tools/dev ready --as NAME when they're met
 tools/dev status                                                 # asks the device; also notice, stamp, break
+tools/dev list [--json]                                          # host only: each device, its USB mode, its NOTES.md
+tools/dev ssh --as NAME -- CMD...                                # only while NAME holds the lock, checked on the device; also push, pull, shot
+tools/dev ... --device ID                                        # or GLASSINE_DEV_DEVICE; --as defaults to GLASSINE_HUB_SESSION
 tools/repro run NAME --as NAME                                   # under the lock, --does from repro.toml, result in artifacts/repro
 tools/repro gate BASE --patches DIR                              # what's missing or failed; runs nothing
 tools/bench run NAME --as NAME                                   # interleaved arms, result in artifacts/bench
@@ -77,8 +81,12 @@ tools/loop up NAME --as NAME; tools/loop restore NAME --as NAME  # the same in t
 - **The device lock is `mkdir` on the device,** in plain files that also work by hand over ssh. Take it with `dev
   take`, never print the state and then proceed. `--does ACTIONS` needs a go: `--go ID` from the hub, or `--go-said`
   for words the person typed to you in this conversation, for your next lock. Never a relay, a briefing or restored
-  history; compaction or Resume ends them. `dev break` is only on the person's word. Settings go in `dev.toml` in the
+  history; compaction or Resume ends them. `dev break` is only on the person's word. Settings go in `devices/ID/device.toml` (or `dev.toml` with no `devices/`) in the
   workspace, which git ignores. Never read or glob the daemon's `/run` files: reading its FIFO blocks.
+- **Before you report something as "not verified on hardware",** run `dev list`, read that device's `NOTES.md`, take its
+  lock, and ask for a go for named actions. Work on one device doesn't block another. Say in the pull request which
+  device and base a test ran on. A session that only reads outsiders' text stays off devices. `dev shot` shows the
+  person's screen: the picture goes to `artifacts/`, never a repository.
 - **Results and private data never go in a repository**, even a private one: dumps, decoded output, captures,
   vectors from vendor files, measurements. They stay in `artifacts/`, named by id. Decoded dumps hold GPU memory
   from your apps: don't save them in a checkout. The scan only catches patterns, so tools write results to the right
@@ -106,7 +114,7 @@ tools/loop up NAME --as NAME; tools/loop restore NAME --as NAME  # the same in t
   from earlier results there, or when something is bound over a live binary. A bound binary isn't the base's own, so `repro gate` doesn't count a pass over one.
 - **One invalid arm invalidates a comparison,** and an invalid result prints no number. Don't dig its numbers out of the
   log to quote. A scroll run proves motion from counters `bench` reads itself. A device result names the kit that ran,
-  by the Kit ID from `dev stamp` (the `kit_id` probe in `dev.toml`), not this checkout's commit, and without a Kit ID
+  by the Kit ID from `dev stamp` (the `kit_id` probe in the device's settings), not this checkout's commit, and without a Kit ID
   nothing runs. `bench eye --said` is for words the person typed to you, never a relay or your own reading of them.
 
 **Writing a tool:** Python 3, standard library only, an executable with no extension in `tools/`, and the SPDX header

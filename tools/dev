@@ -11,6 +11,29 @@
   dev stamp [--json]
   dev status [--json]
   dev break --why WORDS [--as NAME]
+  dev list [--json]
+  dev ssh --as NAME -- CMD...
+  dev push --as NAME LOCAL REMOTE        dev pull --as NAME REMOTE LOCAL
+  dev shot --as NAME --out FILE
+
+Every subcommand takes --device ID (before or after it, ahead of any --), else GLASSINE_DEV_DEVICE, else the only
+device there is. --as defaults to GLASSINE_HUB_SESSION. take exports the chosen device to its CMD, so loop, repro
+and bench follow it.
+
+list is host only and never contacts a device: each devices/ID, which of its USB modes is plugged into this host
+(from /sys/bus/usb/devices; GLASSINE_DEV_SYSFS moves that root, for tests), and where its NOTES.md is. The serial
+is never read.
+
+ssh, push, pull and shot act on the device only while NAME holds the lock, which is checked on the device in the
+same ssh call, right before they run. Otherwise nothing runs: exit 97, saying who holds it or that nobody does.
+ssh: one CMD argument is a shell command line, several are quoted as argv. stdin, stdout and stderr pass through
+as bytes, the exit status is CMD's, ssh's own failure is 255. No time limit.
+push/pull: regular files, REMOTE an absolute path. push needs the free space at the target to exceed the size by
+64 MiB (exit 98), writes a temp file beside the target, compares sha256 (exit 99 if it differs), then moves it in,
+with the local mode bits. pull writes a temp file beside LOCAL, compares sha256, then renames it, mode 0600.
+shot: finds the session_process (a setting), takes its WAYLAND_DISPLAY and XDG_RUNTIME_DIR, runs grim, and writes
+FILE (mode 0600) only if it is a PNG. A screenshot shows the person's screen: it goes in artifacts/ (tools/art),
+never in a repository.
 
 take: mkdir decides, exit status only. CMD runs on this host, chained on success, and the lock is
 released when it ends, unless --keep. Without CMD it's held until dev release --as NAME. The order is
@@ -36,7 +59,10 @@ On the device, in the store folder, by hand over ssh too:
   left.d/<state>        owner: why: since:
   history.d/            old lock records: released and broken
 
-Settings: dev.toml in the workspace, ignored by git (see DEFAULTS in devlib.py, [probes] for commands).
+Settings: devices/ID/device.toml in the workspace, ignored by git (ID is the folder name; a name key there must
+be the same), or with no devices/ folder dev.toml. See DEFAULTS in devlib.py, [probes] for commands, [usb] for
+mode = "vvvv:pppp" or "vvvv:pppp Words" (a prefix of the product string), binds_expected for the deployment's own
+mount points ("/x/" matches all beneath it), session_process for shot.
 GLASSINE_DEV_SSH and GLASSINE_DEV_STORE override it. ssh has no default: give it here or there. Never give it anything under /run: dev refuses a setting or probe
 that names it, but that is a tripwire for a slip (odd spellings get past it), not a guarantee.
 """
@@ -48,8 +74,12 @@ import os
 import re
 import secrets
 import shlex
+import hashlib
 import signal
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,10 +91,13 @@ import wslib  # noqa: E402
 from devlib import put, word  # noqa: E402
 from wslib import ToolError  # noqa: E402
 
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+NAME = devlib.NAME
 SIGNALS = devlib.SIGNALS
 # You can hold the device while a session holds the lock for an eye test: "I've got the device" doesn't refuse it.
 WHILE_YOU_HOLD = {"eye-test"}
+
+
+NEEDS_AS = {"take", "release", "wait", "ready", "ssh", "push", "pull", "shot"}
 
 
 class Stop(BaseException):
@@ -305,7 +338,7 @@ def take(a, cmd) -> int:
             if st.locked and st.owner == name:
                 return join(a, cmd, config, device, st)
             if st.locked:
-                raise ToolError(lock_words(st))
+                raise ToolError(lock_words(st) + f"\nTo queue: dev wait --as {name} --on \"the lock is free\" --until 2h")
             raise ToolError("the lock was held and has just gone: try again" if expect else "the lock is free: a new take needs --expect")
         passed(a, config, device, device.read(devlib.CHECK_PROBES), name)
         report(config, device)
@@ -551,16 +584,181 @@ def stamp(a) -> int:
     return 0
 
 
+def holder_guard(device, name: str) -> str:
+    """Shell that exits 97 unless NAME holds the lock, for the front of the one ssh call that acts."""
+    s = f"{device.quoted}/lock.d"
+    return f"""if [ ! -d {s} ]; then echo "dev: nobody holds the lock, so nothing ran: dev take first" >&2; exit 97; fi
+o=$(cat {s}/owner 2>/dev/null)
+if [ "$o" != {shlex.quote(name)} ]; then printf 'dev: the lock is held by %s, not by {name}, so nothing ran\\n' "${{o:-someone (owner not written yet)}}" >&2; exit 97; fi
+"""
+
+
+def acting(a):
+    name = name_of(a.name)
+    config = devlib.load_config()
+    return name, config, devlib.Device(config)
+
+
+def finish(code: int) -> int:
+    """97 and 255 mean what they say; any other failure of the helper is 1, its words already on stderr."""
+    return code if code in (0, 97, 255) else 1
+
+
+def ssh_cmd(a, cmd) -> int:
+    if not cmd:
+        raise ToolError("dev ssh needs the command after --")
+    name, config, device = acting(a)
+    line = cmd[0] if len(cmd) == 1 else " ".join(map(shlex.quote, cmd))
+    return device.passthrough(holder_guard(device, name) + line).wait()
+
+
+def file_sha(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def remote_path(text: str) -> str:
+    if not text.startswith("/"):
+        raise ToolError(f"{text!r}: the path on the device must be absolute")
+    if devlib.touches_run(text):
+        raise ToolError(f"{text!r}: never read or glob /run on the device, its control FIFO blocks")
+    return text
+
+
+def push(a) -> int:
+    name, config, device = acting(a)
+    remote = remote_path(a.remote)
+    try:
+        info = os.stat(a.local)
+    except OSError as e:
+        raise ToolError(f"{a.local}: {e.strerror}") from e
+    if not stat.S_ISREG(info.st_mode):
+        raise ToolError(f"{a.local}: regular files only")
+    q = shlex.quote(remote)
+    script = holder_guard(device, name) + f"""if [ -d {q} ]; then printf 'dev: %s is a folder\\n' {q} >&2; exit 1; fi
+set -- $(df -Pk "$(dirname -- {q})" | tail -n 1)
+if [ "$4" -lt {(info.st_size + 64 * 2**20) // 1024 + 1} ] 2>/dev/null; then echo "dev: not enough room at the target: $4 KiB free, the file and 64 MiB more are needed" >&2; exit 98; fi
+if [ -z "$4" ]; then echo "dev: can't tell the free space at the target" >&2; exit 98; fi
+t={q}".dev-tmp.$$"
+cat > "$t" || {{ rm -f "$t"; exit 1; }}
+if [ "$(sha256sum "$t" | cut -d' ' -f1)" != {file_sha(a.local)} ]; then rm -f "$t"; echo "dev: the copy on the device differs (sha256), removed" >&2; exit 99; fi
+chmod {info.st_mode & 0o7777:04o} "$t" && mv -f "$t" {q} || {{ rm -f "$t"; exit 1; }}
+"""
+    with open(a.local, "rb") as f:
+        code = device.passthrough(script, stdin=f).wait()
+    return code if code in (0, 97, 98, 99, 255) else 1
+
+
+def pull(a) -> int:
+    name, config, device = acting(a)
+    remote = remote_path(a.remote)
+    local = Path(a.local)
+    if local.is_dir():
+        raise ToolError(f"{a.local} is a folder: name the file")
+    q = shlex.quote(remote)
+    script = holder_guard(device, name) + f"""if [ ! -f {q} ]; then printf "dev: %s isn't a regular file there\\n" {q} >&2; exit 1; fi
+sum=$(sha256sum {q} | cut -d' ' -f1) || exit 1
+printf '%s\\n' "$sum"
+cat {q}
+"""
+    fd, tmp = tempfile.mkstemp(prefix=local.name + ".dev-tmp.", dir=local.parent)  # 0600, beside LOCAL
+    try:
+        with os.fdopen(fd, "wb") as out:
+            proc = device.passthrough(script, stdout=subprocess.PIPE)
+            want = proc.stdout.readline().strip().decode(errors="replace")
+            h = hashlib.sha256()
+            for block in iter(lambda: proc.stdout.read(1 << 20), b""):
+                h.update(block)
+                out.write(block)
+        code = proc.wait()
+        if code:
+            return code if code in (97, 255) else 1
+        if h.hexdigest() != want:
+            raise ToolError("the copy differs from the file on the device (sha256), nothing written")
+        os.replace(tmp, local)
+        tmp = None
+    finally:
+        if tmp:
+            os.unlink(tmp)
+    return 0
+
+
+PNG = b"\x89PNG\r\n\x1a\n"
+
+
+def shot(a) -> int:
+    name, config, device = acting(a)
+    if not config.session_process:
+        raise ToolError("no session_process set in the device's settings: the process whose display to capture")
+    out = Path(a.out)
+    script = holder_guard(device, name) + f"""pid=$(pidof -s {shlex.quote(config.session_process)}) || {{ echo "dev: {config.session_process} isn't running there" >&2; exit 96; }}
+w=$(tr '\\0' '\\n' < /proc/$pid/environ | sed -n 's/^WAYLAND_DISPLAY=//p' | head -n 1)
+x=$(tr '\\0' '\\n' < /proc/$pid/environ | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -n 1)
+[ -n "$w" ] && [ -n "$x" ] || {{ echo "dev: no display in the environment of {config.session_process}" >&2; exit 96; }}
+exec env WAYLAND_DISPLAY="$w" XDG_RUNTIME_DIR="$x" grim -t png -
+"""
+    proc = device.passthrough(script, stdout=subprocess.PIPE)
+    data = proc.stdout.read()
+    code = proc.wait()
+    if code:
+        return finish(code)
+    if not data.startswith(PNG):
+        raise ToolError("what came back isn't a PNG, nothing written")
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(data)
+    return 0
+
+
+def listing(a) -> int:
+    rows = []
+    for ident in sorted(d.name for d in (wslib.home() / "devices").iterdir() if NAME.fullmatch(d.name) and d.is_dir()) \
+            if (wslib.home() / "devices").is_dir() else []:
+        folder = wslib.home() / "devices" / ident
+        notes = folder / "NOTES.md"
+        row = {"device": ident, "usb": None, "notes": str(notes.resolve()) if notes.is_file() else None, "error": None}
+        try:
+            if not (folder / "device.toml").is_file():
+                raise ToolError("no device.toml")
+            row["usb"] = devlib.usb_mode(devlib.load_config(ident))
+        except ToolError as e:
+            row["error"] = word(str(e))
+        rows.append(row)
+    if a.json:
+        print(json.dumps({"devices": rows}, ensure_ascii=False))
+    for r in rows if not a.json else ():
+        state = f"error: {r['error']}" if r["error"] else (f"usb mode {r['usb']}" if r["usb"] else "not connected")
+        print(f"{r['device']}: {state}" + (f"; notes {r['notes']}" if r["notes"] else ""))
+    return 0
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = []
     if "--" in argv:
         at = argv.index("--")
         argv, cmd = argv[:at], argv[at + 1:]
+    chosen = []  # --device ID anywhere before --: it goes in the environment, where load_config and loop, repro, bench read it
+    for i, x in enumerate(argv):
+        if x == "--device" and i + 1 < len(argv):
+            chosen = [argv[i + 1]]
+            del argv[i:i + 2]
+            break
+        if x.startswith("--device="):
+            chosen = [x[9:]]
+            del argv[i]
+            break
+    if chosen:
+        os.environ["GLASSINE_DEV_DEVICE"] = name_of(chosen[0])
+    SESSION = os.environ.get("GLASSINE_HUB_SESSION") or None
     p = argparse.ArgumentParser(prog="dev", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
     t = sub.add_parser("take")
-    t.add_argument("--as", dest="name", required=True)
+    t.add_argument("--as", dest="name", default=SESSION, help="default: GLASSINE_HUB_SESSION")
     t.add_argument("--purpose", required=True)
     t.add_argument("--expect", help="how long, like 30m. A join doesn't need it")
     t.add_argument("--does", help="named actions, comma separated: they need a go")
@@ -570,27 +768,39 @@ def main(argv=None) -> int:
     t.add_argument("--ahead", metavar="WHY")
     t.add_argument("--keep", action="store_true")
     r = sub.add_parser("release")
-    r.add_argument("--as", dest="name", required=True)
+    r.add_argument("--as", dest="name", default=SESSION, help="default: GLASSINE_HUB_SESSION")
     r.add_argument("--left", nargs=2, metavar=("STATE", "WHY"))
     w = sub.add_parser("wait")
-    w.add_argument("--as", dest="name", required=True)
+    w.add_argument("--as", dest="name", default=SESSION, help="default: GLASSINE_HUB_SESSION")
     w.add_argument("--on")
     w.add_argument("--until")
     w.add_argument("--for", dest="purpose")
     w.add_argument("--drop", action="store_true")
-    sub.add_parser("ready").add_argument("--as", dest="name", required=True)
+    sub.add_parser("ready").add_argument("--as", dest="name", default=SESSION, help="default: GLASSINE_HUB_SESSION")
     n = sub.add_parser("notice")
-    n.add_argument("--as", dest="name")
+    n.add_argument("--as", dest="name", default=SESSION)
     n.add_argument("words")
     for parser in (sub.add_parser("stamp"), sub.add_parser("status")):
         parser.add_argument("--json", action="store_true")
     b = sub.add_parser("break")
     b.add_argument("--why", required=True)
-    b.add_argument("--as", dest="name")
+    b.add_argument("--as", dest="name", default=SESSION)
+    sub.add_parser("list").add_argument("--json", action="store_true")
+    sub.add_parser("ssh").add_argument("--as", dest="name", default=SESSION, help="default: GLASSINE_HUB_SESSION")
+    for verb, args in (("push", ("local", "remote")), ("pull", ("remote", "local"))):
+        x = sub.add_parser(verb)
+        x.add_argument("--as", dest="name", default=SESSION, help="default: GLASSINE_HUB_SESSION")
+        for arg in args:
+            x.add_argument(arg)
+    x = sub.add_parser("shot", description="A screenshot shows the person's screen: it goes in artifacts/ (tools/art), never in a repository.")
+    x.add_argument("--as", dest="name", default=SESSION, help="default: GLASSINE_HUB_SESSION")
+    x.add_argument("--out", required=True, metavar="FILE")
     a = p.parse_args(argv)
-    if cmd and a.command != "take":
+    if a.command in NEEDS_AS and not a.name:
+        p.error("the following arguments are required: --as (or GLASSINE_HUB_SESSION)")
+    if cmd and a.command not in ("take", "ssh"):
         raise ToolError(f"dev {a.command} takes no command")
-    return {"take": lambda x: take(x, cmd), "release": release, "wait": wait, "ready": ready, "notice": notice,
+    return {"take": lambda x: take(x, cmd), "ssh": lambda x: ssh_cmd(x, cmd), "list": listing, "push": push, "pull": pull, "shot": shot, "release": release, "wait": wait, "ready": ready, "notice": notice,
             "stamp": stamp, "status": status, "break": do_break}[a.command](a)
 
 

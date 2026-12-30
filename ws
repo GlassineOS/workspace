@@ -97,6 +97,8 @@ def status(root: Path) -> dict:
     tasks = {}
     work = root / "work"
     for task in sorted(work.iterdir()) if work.is_dir() else []:
+        if not task.is_dir():  # a log or a note left beside the tasks
+            continue
         tasks[task.name] = [{"repo": c.name, **state(c)} for c in sorted(task.iterdir()) if (c / ".git").exists()]
     return {"main": mains, "tasks": tasks}
 

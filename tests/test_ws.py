@@ -224,3 +224,12 @@ def test_bad_requests_are_refused(root, args):
     ws.main(["sync", "alpha"], root)
     assert ws.main(args, root) == 1
     assert not (root / "x").exists()
+
+
+def test_status_passes_over_a_loose_file_beside_the_tasks(root, capsys):
+    ws.main(["sync"], root)
+    assert ws.main(["new", "topic", "alpha"], root) == 0
+    (root / "work" / "build.log").write_text("x")
+    capsys.readouterr()
+    assert ws.main(["status", "--json"], root) == 0
+    assert list(json.loads(capsys.readouterr().out)["tasks"]) == ["topic"]

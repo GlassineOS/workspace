@@ -65,6 +65,9 @@ url = "git@github.com:GlassineOS/bootstrap-onyx-noteair.git"
 [repo."bootstrap-tolino-vision3hd"]
 url = "git@github.com:GlassineOS/bootstrap-tolino-vision3hd.git"
 
+[repo."circles"]
+url = "git@github.com:GlassineOS/circles.git"
+
 [repo."installer"]
 url = "git@github.com:GlassineOS/installer.git"
 
